@@ -24,7 +24,10 @@ let EMPTY_TTL_MS = 10 * 60_000;   // leerer Raum wird danach gelöscht (Variable
 const TICK_MS = 10_000;             // Prüfintervall solange Spieler da sind
 const COLORS = ["#ff3d7f", "#1fe0c8", "#ffd23f", "#7b5cff", "#2d9cff", "#9be15d", "#ff7a29", "#f4f1ea"];
 const WEATHER = new Set(["auto", "norain", "klar", "wolkig", "regen", "gewitter", "nebel"]);
-const EVENTS = new Set(["enter", "exit", "jump", "shot", "horn", "emote", "dead", "respawn", "flight", "city"]);
+const EVENTS = new Set(["enter", "exit", "jump", "shot", "horn", "emote", "dead", "respawn", "flight", "city", "race", "rwin", "draft", "rank"]);
+const ADMIN_TTL_MS = 60 * 60_000;   // Admin-Sitzung gilt 60 min, dann neu anmelden
+const ADMIN_TRIES = 5;              // Fehlversuche pro Spieler-ID je 15 min
+const ADMIN_TRIES_IP = 12;          // Fehlversuche pro IP je Stunde
 
 const clean = (s, n) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff<>]/g, "").trim().slice(0, n);
 const num = (v, a, b, d) => { v = +v; return Number.isFinite(v) ? Math.min(b, Math.max(a, v)) : d; };
@@ -55,7 +58,7 @@ export default {
     if (!p.startsWith("/api/")) return env.ASSETS ? env.ASSETS.fetch(req) : new Response("Not found", { status: 404 });
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(env) });
     try {
-      if (p === "/api/health") return json(env, { ok: true, service: "city7-online", v: VERSION, max: maxPlayers(env), now: Date.now() });
+      if (p === "/api/health") return json(env, { ok: true, service: "city7-online", v: VERSION, max: maxPlayers(env), now: Date.now(), admin: !!(env.ADMIN_PROMO_CODE && String(env.ADMIN_PROMO_CODE).length >= 6) });
 
       if (p === "/api/rooms" && req.method === "POST") {
         const b = await req.json().catch(() => ({}));
@@ -146,7 +149,7 @@ export class GameRoom extends DurableObject {
   async saveMeta() { if (this.meta) await this.ctx.storage.put("meta", this.meta); }
   async saveGrace() {
     const g = {};
-    for (const p of this.P.values()) if (!p.ws) g[p.pid] = { pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn, lost: p.lost, st: p.st, money: p.money || 0 };
+    for (const p of this.P.values()) if (!p.ws) g[p.pid] = { pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn, lost: p.lost, st: p.st, money: p.money || 0, adm: p.adm || 0, ip: p.ip };
     await this.ctx.storage.put("grace", g);
   }
   async schedule(ms) {
@@ -161,7 +164,7 @@ export class GameRoom extends DurableObject {
   }
 
   ownerSid() { const o = this.meta && this.P.get(this.meta.owner); return o ? o.sid : 0; }
-  pub(p) { return { i: p.sid, n: p.name, look: p.look, col: p.col, own: !!(this.meta && this.meta.owner === p.pid), on: !!p.ws, st: p.st, rd: p.ride || 0 }; }
+  pub(p) { return { i: p.sid, n: p.name, look: p.look, col: p.col, own: !!(this.meta && this.meta.owner === p.pid), on: !!p.ws, st: p.st, rd: p.ride || 0, adm: this.isAdmin(p) }; }
   send(ws, o) { try { ws.send(JSON.stringify(o)); } catch (e) {} }
   bc(o, exceptPid) { const s = JSON.stringify(o); for (const p of this.P.values()) if (p.ws && p.pid !== exceptPid) { try { p.ws.send(s); } catch (e) {} } }
   bySid(sid) { for (const p of this.P.values()) if (p.sid === sid) return p; return null; }
@@ -192,12 +195,12 @@ export class GameRoom extends DurableObject {
       const L = [...this.P.values()];
       return Response.json({ exists: true, name: this.meta.name, players: L.length, online: L.filter(p => p.ws).length, max: this.meta.max, pub: this.meta.pub, names: L.map(p => p.name), owner: (this.P.get(this.meta.owner) || {}).name || null, created: this.meta.created });
     }
-    if (url.pathname === "/ws") return this.accept(url);
+    if (url.pathname === "/ws") return this.accept(url, req);
     return new Response("not found", { status: 404 });
   }
 
   /* neue WebSocket-Verbindung */
-  async accept(url) {
+  async accept(url, req) {
     const pair = new WebSocketPair();
     const client = pair[0], ws = pair[1];
     this.ctx.acceptWebSocket(ws);
@@ -226,8 +229,8 @@ export class GameRoom extends DurableObject {
       this.P.set(pid, p);
     }
     p.name = this.uniqueName(clean(url.searchParams.get("name"), 16) || "Spieler", pid);
-    p.look = look; p.bucket = { t: now, n: 40 }; p.bad = 0; p.lastMsg = now;
-    ws.serializeAttachment({ pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn });
+    p.look = look; p.bucket = { t: now, n: 40 }; p.bad = 0; p.lastMsg = now; p.ip = (req && req.headers.get("cf-connecting-ip")) || "local";
+    this.attach(p);
     if (!this.P.has(this.meta.owner)) this.meta.owner = pid;
     this.meta.emptySince = 0;
     await this.saveMeta();
@@ -263,10 +266,76 @@ export class GameRoom extends DurableObject {
       case "unride": if (p.ride) { const d = this.bySid(p.ride); p.ride = 0; if (d && d.ws) this.send(d.ws, { t: "ev", i: p.sid, k: "unride" }); } return;
       case "world": if (this.meta.owner === p.pid && WEATHER.has(m.w)) { this.meta.w = m.w; await this.saveMeta(); this.bc({ t: "world", w: m.w }); } return;
       case "kick": { if (this.meta.owner !== p.pid) return; const q = this.bySid(+m.i); if (q && q !== p) { this.meta.ban = [...(this.meta.ban || []), q.pid].slice(-20); await this.saveMeta(); this.kick(q, "kicked", "Der Raumbesitzer hat dich entfernt"); } return; }
-      case "name": { const n = this.uniqueName(clean(m.n, 16) || p.name, p.pid); if (n !== p.name) { p.name = n; ws.serializeAttachment({ pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn }); this.bc({ t: "name", i: p.sid, n }); } return; }
+      case "name": { const n = this.uniqueName(clean(m.n, 16) || p.name, p.pid); if (n !== p.name) { p.name = n; this.attach(p); this.bc({ t: "name", i: p.sid, n }); } return; }
       case "tp": return this.send(ws, { t: "tp", c: num(m.c, 0, 1e15, 0), s: Date.now() });
+      case "adminlogin": return this.onAdminLogin(p, m, now);
+      case "adm": return this.onAdmin(p, m, now);
+      case "draft": return this.onDraft(p);
       case "bye": await this.remove(p, "left"); try { ws.close(1000, "bye"); } catch (e) {} return;
     }
+  }
+
+  attach(p) { try { p.ws && p.ws.serializeAttachment({ pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn, ip: p.ip, adm: p.adm || 0 }); } catch (e) {} }
+  isAdmin(p) { return !!(p && p.adm && p.adm > Date.now() && this.env.ADMIN_PROMO_CODE); }
+
+  /* ---------- Admin: Anmeldung per Promocode (Cloudflare-Secret ADMIN_PROMO_CODE) ---------- */
+  async onAdminLogin(p, m, now) {
+    const secret = this.env.ADMIN_PROMO_CODE ? String(this.env.ADMIN_PROMO_CODE) : "";
+    const res = (ok, code, extra) => this.send(p.ws, Object.assign({ t: "adminres", ok, code }, extra || {}));
+    if (secret.length < 6) return res(false, "disabled");
+    const lim = (await this.ctx.storage.get("admlim")) || {};
+    for (const k of Object.keys(lim)) if (now - lim[k].t > 3600_000) delete lim[k];
+    const kp = "p:" + p.pid, ki = "i:" + (p.ip || "local");
+    const fp = lim[kp] && now - lim[kp].t < 15 * 60_000 ? lim[kp].n : 0, fi = lim[ki] ? lim[ki].n : 0;
+    if (fp >= ADMIN_TRIES || fi >= ADMIN_TRIES_IP) return res(false, "locked", { wait: Math.ceil((15 * 60_000 - (now - (lim[kp] || lim[ki]).t)) / 60000) });
+    const given = typeof m.code === "string" ? m.code.slice(0, 128) : "";
+    const enc = new TextEncoder();
+    const [a, b] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(given)), crypto.subtle.digest("SHA-256", enc.encode(secret))]);
+    let ok = false;
+    try { ok = crypto.subtle.timingSafeEqual(a, b); } catch (e) { const x = new Uint8Array(a), y = new Uint8Array(b); let d = 0; for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i]; ok = d === 0; }
+    if (!ok) {
+      lim[kp] = { t: lim[kp] && now - lim[kp].t < 15 * 60_000 ? lim[kp].t : now, n: fp + 1 }; lim[ki] = { t: lim[ki] ? lim[ki].t : now, n: fi + 1 };
+      await this.ctx.storage.put("admlim", lim);
+      return res(false, "wrong", { left: Math.max(0, ADMIN_TRIES - fp - 1) });
+    }
+    delete lim[kp]; await this.ctx.storage.put("admlim", lim);
+    p.adm = now + ADMIN_TTL_MS; this.attach(p); await this.saveGrace();
+    res(true, "ok", { exp: p.adm });
+    this.bc({ t: "admin", i: p.sid, on: true });
+  }
+
+  /* ---------- Admin-Befehle: jede Aktion wird hier geprüft ---------- */
+  async onAdmin(p, m, now) {
+    const res = (ok, code, extra) => this.send(p.ws, Object.assign({ t: "admres", cmd: String(m.cmd || "").slice(0, 12), ok, code }, extra || {}));
+    if (!this.isAdmin(p)) { p.bad += 3; return res(false, p.adm ? "expired" : "denied"); }
+    p.admLog = (p.admLog || []).filter(t => now - t < 10_000);
+    if (p.admLog.length >= 20) return res(false, "rate");
+    p.admLog.push(now);
+    const target = () => { const q = this.bySid(+m.i); return q && q !== p ? q : null; };
+    switch (m.cmd) {
+      case "list": return res(true, "ok", { players: [...this.P.values()].map(q => ({ i: q.sid, n: q.name, on: !!q.ws, adm: this.isAdmin(q), c: q.st ? q.st.c : "", x: q.st ? Math.round(q.st.x) : 0, z: q.st ? Math.round(q.st.z) : 0, y: q.st ? Math.round(q.st.y) : 0, ri: q.st ? q.st.ri : "", hp: q.st ? q.st.hp : 0 })) });
+      case "fly": { p.fly = !!m.on; this.bc({ t: "admin", i: p.sid, on: true, fly: p.fly }); return res(true, "ok", { on: p.fly }); }
+      case "tpto": { const q = target(); if (!q || !q.st) return res(false, "target"); if (q.st.ri) return res(false, "inside");
+        const a = Math.random() * 6.283; this.send(p.ws, { t: "admtp", x: q.st.x + Math.sin(a) * 3, y: q.st.y, z: q.st.z + Math.cos(a) * 3, c: q.st.c, why: "tpto", n: q.name }); return res(true, "ok"); }
+      case "tpxyz": { const x = +m.x, z = +m.z, y = m.y == null || m.y === "" ? null : +m.y, c = m.c === "miami" ? "miami" : "bremen";
+        if (!Number.isFinite(x) || !Number.isFinite(z) || Math.abs(x) > 50000 || Math.abs(z) > 50000 || (y != null && (!Number.isFinite(y) || y < -10 || y > 800))) return res(false, "coords");
+        this.send(p.ws, { t: "admtp", x, y, z, c, why: "xyz" }); return res(true, "ok"); }
+      case "bring": { const q = target(); if (!q || !q.ws) return res(false, "target"); if (!p.st || p.st.ri) return res(false, "inside");
+        const a = Math.random() * 6.283; this.send(q.ws, { t: "admtp", x: p.st.x + Math.sin(a) * 3, y: p.st.y, z: p.st.z + Math.cos(a) * 3, c: p.st.c, why: "bring", n: p.name }); return res(true, "ok"); }
+      case "spec": { if (!m.i) { p.spec = 0; return res(true, "ok", { i: 0 }); } const q = target(); if (!q) return res(false, "target"); p.spec = q.sid; return res(true, "ok", { i: q.sid }); }
+      case "weather": { if (!WEATHER.has(m.w)) return res(false, "param"); this.meta.w = m.w; await this.saveMeta(); this.bc({ t: "world", w: m.w }); return res(true, "ok"); }
+      case "time": { const h = +m.h; if (!Number.isFinite(h) || h < 0 || h >= 24) return res(false, "param"); this.meta.t0 = now; this.meta.tod0 = h; await this.saveMeta(); this.bc({ t: "world", t0: now, tod0: h }); return res(true, "ok"); }
+      case "logout": { p.adm = 0; p.fly = false; p.spec = 0; this.attach(p); this.bc({ t: "admin", i: p.sid, on: false }); return res(true, "ok"); }
+    }
+    return res(false, "cmd");
+  }
+
+  /* ---------- Einberufung: höchstens einmal pro Spieler-ID (raumübergreifend) ---------- */
+  async onDraft(p) {
+    let ok = false;
+    try { const r = await this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("global")).fetch("https://dir/draft", { method: "POST", body: JSON.stringify({ pid: p.pid }) }); ok = (await r.json()).first === true; } catch (e) { ok = false; }
+    this.send(p.ws, { t: "draftres", ok });
+    if (ok) this.bc({ t: "ev", i: p.sid, k: "draft" }, p.pid);
   }
 
   onState(p, m, now) {
@@ -277,6 +346,7 @@ export class GameRoom extends DurableObject {
       m: isId(d.m, 24) ? d.m : "", cc: isCol(d.cc) ? d.cc : "", sp: num(d.sp, -200, 200, 0), sr: num(d.sr, -1, 1, 0),
       hp: Math.round(num(d.hp, 0, 500, 100)), w: isId(d.w, 16) ? d.w : "fist", c: d.c === "miami" ? "miami" : "bremen",
       ri: isId(d.ri, 32) ? d.ri : "", j: num(d.j, 0, 5, 0), rd: p.ride || 0, q: num(d.q, 0, 1e9, 0) | 0,
+      rk: num(d.rk, 0, 9, 0) | 0, ad: this.isAdmin(p) ? 1 : 0,
     };
     // Plausibilität: große Sprünge (Schnellreise, Flug, Krankenhaus …) werden markiert, damit andere nicht „durchs Bild fliegen“
     if (p.st && p.stT) {
@@ -450,6 +520,14 @@ export class RoomDirectory extends DurableObject {
       else rooms[b.code] = { n: b.n, max: b.max, t: now };
       await this.ctx.storage.put("rooms", rooms);
       return new Response("ok");
+    }
+    if (url.pathname === "/draft") {
+      const { pid } = await req.json().catch(() => ({}));
+      if (!PID_RE.test(pid || "")) return Response.json({ first: false });
+      const k = "draft:" + pid;
+      if (await this.ctx.storage.get(k)) return Response.json({ first: false });
+      await this.ctx.storage.put(k, now);
+      return Response.json({ first: true });
     }
     if (url.pathname === "/list") {
       const rooms = (await this.ctx.storage.get("rooms")) || {};
