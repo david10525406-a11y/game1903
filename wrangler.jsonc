@@ -1,0 +1,26 @@
+{
+  // CITY 7 — Online-Server (Cloudflare Worker + Durable Objects) und das Spiel selbst (statische Dateien in ./public)
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "city7-online",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-09-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "GameRoom" },
+      { "name": "DIRECTORY", "class_name": "RoomDirectory" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["GameRoom", "RoomDirectory"] }
+  ],
+  "vars": {
+    "MAX_PLAYERS": "5",
+    "ALLOWED_ORIGINS": "*"
+  },
+  "observability": { "enabled": true }
+}
