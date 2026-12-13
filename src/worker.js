@@ -35,6 +35,39 @@ const isCol = c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c);
 const isId = (s, n) => typeof s === "string" && s.length <= n && /^[a-z0-9_]+$/i.test(s);
 const rnd = n => { const b = new Uint8Array(n); crypto.getRandomValues(b); return [...b].map(x => (x % 36).toString(36)).join(""); };
 const maxPlayers = env => Math.max(2, Math.min(5, parseInt(env.MAX_PLAYERS || "5", 10) || 5));
+async function secretMatches(given, secret) {
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(given)), crypto.subtle.digest("SHA-256", enc.encode(secret))]);
+  const x = new Uint8Array(a), y = new Uint8Array(b); let d = 0;
+  for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
+  return d === 0;
+}
+function b64url(bytes) {
+  let s = "";
+  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+async function adminToken(env, exp) {
+  const secret = env.ADMIN_PROMO_CODE ? String(env.ADMIN_PROMO_CODE) : "";
+  if (secret.length < 5) return "";
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("city7-admin-v1|" + exp));
+  return String(exp) + "." + b64url(sig);
+}
+async function verifyAdminToken(env, token) {
+  const secret = env.ADMIN_PROMO_CODE ? String(env.ADMIN_PROMO_CODE) : "";
+  if (secret.length < 5 || typeof token !== "string") return 0;
+  const m = token.match(/^(\d{13})\.([A-Za-z0-9_-]{43})$/);
+  if (!m) return 0;
+  const exp = +m[1], now = Date.now();
+  if (!Number.isSafeInteger(exp) || exp <= now || exp > now + ADMIN_TTL_MS + 60_000) return 0;
+  const expected = await adminToken(env, exp);
+  const a = new TextEncoder().encode(expected.slice(expected.indexOf(".") + 1));
+  const b = new TextEncoder().encode(m[2]);
+  if (a.length !== b.length) return 0;
+  let d = 0; for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0 ? exp : 0;
+}
 
 function cors(env) {
   return {
@@ -58,12 +91,36 @@ export default {
     if (!p.startsWith("/api/")) return env.ASSETS ? env.ASSETS.fetch(req) : new Response("Not found", { status: 404 });
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(env) });
     try {
-      if (p === "/api/health") return json(env, { ok: true, service: "city7-online", v: VERSION, max: maxPlayers(env), now: Date.now(), admin: !!(env.ADMIN_PROMO_CODE && String(env.ADMIN_PROMO_CODE).length >= 6) });
+      if (p === "/api/health") return json(env, { ok: true, service: "city7-online", v: VERSION, max: maxPlayers(env), now: Date.now(), admin: !!(env.ADMIN_PROMO_CODE && String(env.ADMIN_PROMO_CODE).length >= 5) });
+
+      if (p === "/api/admin/verify" && req.method === "POST") {
+        const b = await req.json().catch(() => ({}));
+        const ip = req.headers.get("cf-connecting-ip") || "local";
+        const r = await dirStub(env).fetch("https://dir/admin-verify", { method: "POST", body: JSON.stringify({ ip, code: typeof b.code === "string" ? b.code.slice(0, 128) : "" }) });
+        return json(env, await r.json().catch(() => ({ ok: false, code: "server" })), r.status);
+      }
+
+      if (["/api/admin/rooms", "/api/admin/ban", "/api/admin/unban", "/api/admin/action"].includes(p) && req.method === "POST") {
+        const b = await req.json().catch(() => ({}));
+        if (!(await verifyAdminToken(env, b.token))) return json(env, { ok: false, code: "denied" }, 401);
+        if (p === "/api/admin/action") {
+          const code = String(b.room || "").toUpperCase(), pid = String(b.pid || ""), action = String(b.action || "");
+          if (!CODE_RE.test(code) || !PID_RE.test(pid) || !["freeze", "unfreeze", "jail"].includes(action)) return json(env, { ok: false, code: "bad_action" }, 400);
+          const r = await roomStub(env, code).fetch("https://room/admin-troll", { method: "POST", body: JSON.stringify({ pid, action, sec: b.sec }) });
+          return json(env, await r.json().catch(() => ({ ok: false, code: "server" })), r.status);
+        }
+        const path = p === "/api/admin/rooms" ? "/admin-rooms" : p === "/api/admin/ban" ? "/admin-ban" : "/admin-unban";
+        const body = p === "/api/admin/rooms" ? {} : { pid: String(b.pid || ""), name: clean(b.name, 32) };
+        const r = await dirStub(env).fetch("https://dir" + path, { method: "POST", body: JSON.stringify(body) });
+        return json(env, await r.json().catch(() => ({ ok: false, code: "server" })), r.status);
+      }
 
       if (p === "/api/rooms" && req.method === "POST") {
         const b = await req.json().catch(() => ({}));
         const pid = String(b.pid || "");
         if (!PID_RE.test(pid)) return json(env, { ok: false, error: "bad_pid" }, 400);
+        const banned = await dirStub(env).fetch("https://dir/is-banned?pid=" + encodeURIComponent(pid)).then(r => r.json()).catch(() => ({ banned: false }));
+        if (banned.banned) return json(env, { ok: false, error: "banned" }, 403);
         const ip = req.headers.get("cf-connecting-ip") || "local";
         const lim = await dirStub(env).fetch("https://dir/allow", { method: "POST", body: JSON.stringify({ ip }) });
         if (lim.status === 429) return json(env, { ok: false, error: "rate" }, 429);
@@ -103,6 +160,9 @@ export default {
           const u = new URL("https://room/ws");
           u.search = url.search;
           u.searchParams.set("code", code);
+          const exp = await verifyAdminToken(env, url.searchParams.get("at") || "");
+          u.searchParams.delete("at"); u.searchParams.delete("adminExp");
+          if (exp) u.searchParams.set("adminExp", String(exp));
           return roomStub(env, code).fetch(new Request(u, req));
         }
         const s = await roomStub(env, code).fetch("https://room/status").then(r => r.json());
@@ -149,7 +209,7 @@ export class GameRoom extends DurableObject {
   async saveMeta() { if (this.meta) await this.ctx.storage.put("meta", this.meta); }
   async saveGrace() {
     const g = {};
-    for (const p of this.P.values()) if (!p.ws) g[p.pid] = { pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn, lost: p.lost, st: p.st, money: p.money || 0, adm: p.adm || 0, ip: p.ip };
+    for (const p of this.P.values()) if (!p.ws) g[p.pid] = { pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn, lost: p.lost, st: p.st, money: p.money || 0, adm: p.adm || 0, ip: p.ip, frozen: !!p.frozen, freezePos: p.freezePos || null };
     await this.ctx.storage.put("grace", g);
   }
   async schedule(ms) {
@@ -159,7 +219,7 @@ export class GameRoom extends DurableObject {
   }
   dirUpdate(del) {
     if (!this.meta) return;
-    const body = JSON.stringify({ code: this.meta.code, n: this.P ? this.P.size : 0, max: this.meta.max, pub: this.meta.pub, del: !!del });
+    const body = JSON.stringify({ code: this.meta.code, name: this.meta.name, n: this.P ? [...this.P.values()].filter(p => p.ws).length : 0, max: this.meta.max, pub: this.meta.pub, created: this.meta.created, del: !!del });
     this.ctx.waitUntil(this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("global")).fetch("https://dir/upd", { method: "POST", body }).catch(() => {}));
   }
 
@@ -187,6 +247,7 @@ export class GameRoom extends DurableObject {
       const b = await req.json();
       this.meta = { code: b.code, name: b.name || ("Welt " + b.code), owner: b.owner, pub: !!b.pub, max: b.max || 5, t0: Date.now(), tod0: 9, w: "auto", nextSid: 1, created: Date.now(), emptySince: Date.now(), ban: [] };
       await this.saveMeta();
+      this.dirUpdate();
       await this.ctx.storage.setAlarm(Date.now() + EMPTY_TTL_MS);
       return new Response("ok");
     }
@@ -194,6 +255,39 @@ export class GameRoom extends DurableObject {
       if (!this.meta) return Response.json({ exists: false });
       const L = [...this.P.values()];
       return Response.json({ exists: true, name: this.meta.name, players: L.length, online: L.filter(p => p.ws).length, max: this.meta.max, pub: this.meta.pub, names: L.map(p => p.name), owner: (this.P.get(this.meta.owner) || {}).name || null, created: this.meta.created });
+    }
+    if (url.pathname === "/admin-status") {
+      if (!this.meta) return Response.json({ exists: false });
+      return Response.json({ exists: true, code: this.meta.code, name: this.meta.name, max: this.meta.max, created: this.meta.created, players: [...this.P.values()].map(p => ({ pid: p.pid, i: p.sid, n: p.name, on: !!p.ws, frozen: !!p.frozen, adm: this.isAdmin(p) })) });
+    }
+    if (url.pathname === "/admin-ban") {
+      const b = await req.json().catch(() => ({})), pid = String(b.pid || "");
+      if (!PID_RE.test(pid)) return Response.json({ ok: false, code: "bad_pid" }, { status: 400 });
+      const p = this.P.get(pid);
+      if (!p) return Response.json({ ok: true, removed: false });
+      this.meta.ban = [...new Set([...(this.meta.ban || []), pid])].slice(-1000);
+      await this.saveMeta();
+      if (p.ws) { this.send(p.ws, { t: "err", code: "banned", msg: "Du wurdest global gesperrt" }); try { p.ws.close(4403, "banned"); } catch (e) {} }
+      await this.remove(p, "banned");
+      return Response.json({ ok: true, removed: true });
+    }
+    if (url.pathname === "/admin-troll") {
+      const b = await req.json().catch(() => ({})), pid = String(b.pid || ""), action = String(b.action || "");
+      if (!PID_RE.test(pid) || !["freeze", "unfreeze", "jail"].includes(action)) return Response.json({ ok: false, code: "bad_action" }, { status: 400 });
+      const p = this.P.get(pid);
+      if (!p || !p.ws) return Response.json({ ok: false, code: "offline" }, { status: 404 });
+      if (action === "freeze" || action === "unfreeze") {
+        p.frozen = action === "freeze";
+        if (p.frozen) p.freezePos = p.st ? { x: p.st.x, y: p.st.y, z: p.st.z, h: p.st.h, c: p.st.c } : null;
+        else delete p.freezePos;
+        this.attach(p); await this.saveGrace();
+        this.send(p.ws, { t: "adminfx", k: action, i: p.sid, sec: 0 });
+        return Response.json({ ok: true, frozen: p.frozen });
+      }
+      const sec = num(b.sec, 30, 900, 180) | 0;
+      p.frozen = false; delete p.freezePos; this.attach(p); await this.saveGrace();
+      this.send(p.ws, { t: "adminfx", k: "jail", i: p.sid, sec, stars: 3 });
+      return Response.json({ ok: true, sec });
     }
     if (url.pathname === "/ws") return this.accept(url, req);
     return new Response("not found", { status: 404 });
@@ -213,7 +307,10 @@ export class GameRoom extends DurableObject {
     if ((+url.searchParams.get("v") || 0) !== VERSION) return fail("version", "Bitte lade die Seite neu — neue Spielversion");
     const pid = url.searchParams.get("pid") || "";
     if (!PID_RE.test(pid)) return fail("badpid", "Ungültige Spieler-ID");
+    const globalBan = await this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("global")).fetch("https://dir/is-banned?pid=" + encodeURIComponent(pid)).then(r => r.json()).catch(() => ({ banned: false }));
+    if (globalBan.banned) return fail("banned", "Du wurdest global gesperrt");
     if ((this.meta.ban || []).includes(pid)) return fail("kicked", "Du wurdest aus diesem Raum entfernt");
+    const adminExp = +url.searchParams.get("adminExp") || 0;
     let look = { s: "#ff3d7f", p: "#1b1b24", cap: null };
     try { const l = JSON.parse(url.searchParams.get("look") || "{}"); look = { s: isCol(l.s) ? l.s : look.s, p: isCol(l.p) ? l.p : look.p, cap: isCol(l.cap) ? l.cap : null }; } catch (e) {}
     const now = Date.now();
@@ -223,11 +320,12 @@ export class GameRoom extends DurableObject {
       if (p.ws) { this.send(p.ws, { t: "err", code: "replaced", msg: "Du bist in einem anderen Fenster mit diesem Raum verbunden" }); try { p.ws.close(4005, "replaced"); } catch (e) {} }
       p.ws = ws; p.cn = (p.cn || 0) + 1; p.lost = 0;
     } else {
-      if (this.P.size >= this.meta.max) return fail("full", `Raum ist voll (${this.meta.max}/${this.meta.max} Spieler)`);
+      if (this.P.size >= this.meta.max && adminExp <= now) return fail("full", `Raum ist voll (${this.meta.max}/${this.meta.max} Spieler)`);
       const sid = this.meta.nextSid++;
       p = { pid, sid, name: "", look, col: COLORS[(sid - 1) % COLORS.length], joined: now, cn: 1, ws, st: null, stT: 0, lost: 0, money: 0, payLog: [], chatLog: [], ride: 0 };
       this.P.set(pid, p);
     }
+    if (adminExp > now) p.adm = adminExp;
     p.name = this.uniqueName(clean(url.searchParams.get("name"), 16) || "Spieler", pid);
     p.look = look; p.bucket = { t: now, n: 40 }; p.bad = 0; p.lastMsg = now; p.ip = (req && req.headers.get("cf-connecting-ip")) || "local";
     this.attach(p);
@@ -235,7 +333,8 @@ export class GameRoom extends DurableObject {
     this.meta.emptySince = 0;
     await this.saveMeta();
     await this.saveGrace();
-    this.send(ws, { t: "welcome", v: VERSION, resumed, you: { i: p.sid, n: p.name, col: p.col, own: this.meta.owner === pid }, room: this.roomInfo(), players: [...this.P.values()].filter(q => q.pid !== pid).map(q => this.pub(q)) });
+    this.send(ws, { t: "welcome", v: VERSION, resumed, you: { i: p.sid, n: p.name, col: p.col, own: this.meta.owner === pid, adm: this.isAdmin(p) }, room: this.roomInfo(), players: [...this.P.values()].filter(q => q.pid !== pid).map(q => this.pub(q)) });
+    if (p.frozen) this.send(ws, { t: "adminfx", k: "freeze", i: p.sid });
     this.bc({ t: resumed ? "back" : "join", p: this.pub(p) }, pid);
     this.dirUpdate();
     await this.schedule(TICK_MS);
@@ -275,14 +374,14 @@ export class GameRoom extends DurableObject {
     }
   }
 
-  attach(p) { try { p.ws && p.ws.serializeAttachment({ pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn, ip: p.ip, adm: p.adm || 0 }); } catch (e) {} }
+  attach(p) { try { p.ws && p.ws.serializeAttachment({ pid: p.pid, sid: p.sid, name: p.name, look: p.look, col: p.col, joined: p.joined, cn: p.cn, ip: p.ip, adm: p.adm || 0, frozen: !!p.frozen, freezePos: p.freezePos || null }); } catch (e) {} }
   isAdmin(p) { return !!(p && p.adm && p.adm > Date.now() && this.env.ADMIN_PROMO_CODE); }
 
   /* ---------- Admin: Anmeldung per Promocode (Cloudflare-Secret ADMIN_PROMO_CODE) ---------- */
   async onAdminLogin(p, m, now) {
     const secret = this.env.ADMIN_PROMO_CODE ? String(this.env.ADMIN_PROMO_CODE) : "";
     const res = (ok, code, extra) => this.send(p.ws, Object.assign({ t: "adminres", ok, code }, extra || {}));
-    if (secret.length < 6) return res(false, "disabled");
+    if (secret.length < 5) return res(false, "disabled");
     const lim = (await this.ctx.storage.get("admlim")) || {};
     for (const k of Object.keys(lim)) if (now - lim[k].t > 3600_000) delete lim[k];
     const kp = "p:" + p.pid, ki = "i:" + (p.ip || "local");
@@ -300,7 +399,7 @@ export class GameRoom extends DurableObject {
     }
     delete lim[kp]; await this.ctx.storage.put("admlim", lim);
     p.adm = now + ADMIN_TTL_MS; this.attach(p); await this.saveGrace();
-    res(true, "ok", { exp: p.adm });
+    res(true, "ok", { exp: p.adm, token: await adminToken(this.env, p.adm) });
     this.bc({ t: "admin", i: p.sid, on: true });
   }
 
@@ -313,7 +412,7 @@ export class GameRoom extends DurableObject {
     p.admLog.push(now);
     const target = () => { const q = this.bySid(+m.i); return q && q !== p ? q : null; };
     switch (m.cmd) {
-      case "list": return res(true, "ok", { players: [...this.P.values()].map(q => ({ i: q.sid, n: q.name, on: !!q.ws, adm: this.isAdmin(q), c: q.st ? q.st.c : "", x: q.st ? Math.round(q.st.x) : 0, z: q.st ? Math.round(q.st.z) : 0, y: q.st ? Math.round(q.st.y) : 0, ri: q.st ? q.st.ri : "", hp: q.st ? q.st.hp : 0 })) });
+      case "list": return res(true, "ok", { players: [...this.P.values()].map(q => ({ pid: q.pid, i: q.sid, n: q.name, on: !!q.ws, frozen: !!q.frozen, adm: this.isAdmin(q), c: q.st ? q.st.c : "", x: q.st ? Math.round(q.st.x) : 0, z: q.st ? Math.round(q.st.z) : 0, y: q.st ? Math.round(q.st.y) : 0, ri: q.st ? q.st.ri : "", hp: q.st ? q.st.hp : 0 })) });
       case "fly": { p.fly = !!m.on; this.bc({ t: "admin", i: p.sid, on: true, fly: p.fly }); return res(true, "ok", { on: p.fly }); }
       case "tpto": { const q = target(); if (!q || !q.st) return res(false, "target"); if (q.st.ri) return res(false, "inside");
         const a = Math.random() * 6.283; this.send(p.ws, { t: "admtp", x: q.st.x + Math.sin(a) * 3, y: q.st.y, z: q.st.z + Math.cos(a) * 3, c: q.st.c, why: "tpto", n: q.name }); return res(true, "ok"); }
@@ -348,6 +447,10 @@ export class GameRoom extends DurableObject {
       ri: isId(d.ri, 32) ? d.ri : "", j: num(d.j, 0, 5, 0), rd: p.ride || 0, q: num(d.q, 0, 1e9, 0) | 0,
       rk: num(d.rk, 0, 9, 0) | 0, ad: this.isAdmin(p) ? 1 : 0,
     };
+    if (p.frozen) {
+      if (!p.freezePos) p.freezePos = p.st ? { x: p.st.x, y: p.st.y, z: p.st.z, h: p.st.h, c: p.st.c } : { x: st.x, y: st.y, z: st.z, h: st.h, c: st.c };
+      Object.assign(st, p.freezePos, { vx: 0, vz: 0, m: "", sp: 0, j: 0 });
+    }
     // Plausibilität: große Sprünge (Schnellreise, Flug, Krankenhaus …) werden markiert, damit andere nicht „durchs Bild fliegen“
     if (p.st && p.stT) {
       const dt = Math.max(0.05, (now - p.stT) / 1000);
@@ -448,6 +551,7 @@ export class GameRoom extends DurableObject {
     p.ws = null; p.lost = Date.now();
     this.bc({ t: "lost", i: p.sid });
     await this.saveGrace();
+    this.dirUpdate();
     await this.schedule(GRACE_MS + 500);
   }
 
@@ -494,14 +598,34 @@ export class GameRoom extends DurableObject {
       return;
     }
     const lostMin = Math.min(...[...this.P.values()].filter(p => !p.ws).map(p => p.lost + GRACE_MS + 200), now + TICK_MS);
+    this.dirUpdate();
     await this.ctx.storage.setAlarm(Math.max(now + 1000, lostMin));
   }
 }
 
 /* ============================== RoomDirectory ============================== */
 export class RoomDirectory extends DurableObject {
+  constructor(ctx, env) { super(ctx, env); this.env = env; }
+
   async fetch(req) {
     const url = new URL(req.url), now = Date.now();
+    if (url.pathname === "/admin-verify") {
+      const b = await req.json().catch(() => ({}));
+      const secret = this.env.ADMIN_PROMO_CODE ? String(this.env.ADMIN_PROMO_CODE) : "";
+      if (secret.length < 5) return Response.json({ ok: false, code: "disabled" }, { status: 503 });
+      const ip = String(b.ip || "local").slice(0, 80), given = typeof b.code === "string" ? b.code.slice(0, 128) : "";
+      const lim = (await this.ctx.storage.get("admverify")) || {};
+      for (const k of Object.keys(lim)) if (now - lim[k].t > 3600_000) delete lim[k];
+      const old = lim[ip], hit = old && now - old.t < 15 * 60_000 ? old : { t: now, n: 0 };
+      if (hit.n >= ADMIN_TRIES) return Response.json({ ok: false, code: "locked", wait: Math.ceil((15 * 60_000 - (now - hit.t)) / 60000) }, { status: 429 });
+      if (!(await secretMatches(given, secret))) {
+        hit.n++; lim[ip] = hit; await this.ctx.storage.put("admverify", lim);
+        return Response.json({ ok: false, code: "wrong", left: Math.max(0, ADMIN_TRIES - hit.n) }, { status: 401 });
+      }
+      delete lim[ip]; await this.ctx.storage.put("admverify", lim);
+      const exp = now + ADMIN_TTL_MS;
+      return Response.json({ ok: true, code: "ok", exp, token: await adminToken(this.env, exp) });
+    }
     if (url.pathname === "/allow") {
       const { ip } = await req.json().catch(() => ({}));
       const ips = (await this.ctx.storage.get("ips")) || {};
@@ -519,7 +643,53 @@ export class RoomDirectory extends DurableObject {
       if (b.del || !b.pub || !(b.n > 0)) delete rooms[b.code];
       else rooms[b.code] = { n: b.n, max: b.max, t: now };
       await this.ctx.storage.put("rooms", rooms);
+      const active = (await this.ctx.storage.get("activeRooms")) || {};
+      if (b.del) delete active[b.code];
+      else active[b.code] = { name: clean(b.name, 48) || ("Welt " + b.code), n: num(b.n, 0, 100, 0), max: num(b.max, 2, 20, 5), pub: !!b.pub, created: +b.created || now, t: now };
+      await this.ctx.storage.put("activeRooms", active);
       return new Response("ok");
+    }
+    if (url.pathname === "/is-banned") {
+      const pid = url.searchParams.get("pid") || "";
+      return Response.json({ banned: PID_RE.test(pid) && !!(await this.ctx.storage.get("gban:" + pid)) });
+    }
+    if (url.pathname === "/admin-rooms") {
+      const active = (await this.ctx.storage.get("activeRooms")) || {};
+      let dirty = false;
+      for (const [code, r] of Object.entries(active)) if (now - r.t > 24 * 3600_000) { delete active[code]; dirty = true; }
+      const entries = Object.entries(active).slice(0, 200);
+      const rooms = await Promise.all(entries.map(async ([code, r]) => {
+        try {
+          const status = await roomStub(this.env, code).fetch("https://room/admin-status").then(x => x.json());
+          if (status.exists) return { ...status, pub: r.pub };
+        } catch (e) {}
+        delete active[code]; dirty = true; return null;
+      }));
+      if (dirty) await this.ctx.storage.put("activeRooms", active);
+      const bans = await this.ctx.storage.list({ prefix: "gban:" });
+      return Response.json({ ok: true, rooms: rooms.filter(Boolean).sort((a, b) => b.players.filter(p => p.on).length - a.players.filter(p => p.on).length || a.created - b.created), bans: [...bans.entries()].map(([k, v]) => ({ pid: k.slice(5), ...v })).slice(0, 200) });
+    }
+    if (url.pathname === "/admin-ban" || url.pathname === "/admin-unban") {
+      const b = await req.json().catch(() => ({})), pid = String(b.pid || "");
+      if (!PID_RE.test(pid)) return Response.json({ ok: false, code: "bad_pid" }, { status: 400 });
+      const ban = url.pathname === "/admin-ban";
+      if (ban) await this.ctx.storage.put("gban:" + pid, { name: clean(b.name, 32) || "Spieler", at: now });
+      else await this.ctx.storage.delete("gban:" + pid);
+      const active = (await this.ctx.storage.get("activeRooms")) || {};
+      for (const [code, r] of Object.entries(active)) if (now - r.t > 24 * 3600_000) delete active[code];
+      await this.ctx.storage.put("activeRooms", active);
+      let removed = 0;
+      if (ban) await Promise.all(Object.keys(active).slice(0, 200).map(async code => {
+        try { const r = await roomStub(this.env, code).fetch("https://room/admin-ban", { method: "POST", body: JSON.stringify({ pid }) }); if ((await r.json()).removed) removed++; } catch (e) {}
+      }));
+      return Response.json({ ok: true, removed });
+    }
+    if (url.pathname === "/admin-troll") {
+      const b = await req.json().catch(() => ({})), pid = String(b.pid || ""), action = String(b.action || "");
+      if (!PID_RE.test(pid) || !["freeze", "unfreeze", "jail"].includes(action)) return Response.json({ ok: false, code: "bad_action" }, { status: 400 });
+      const rooms = (await this.ctx.storage.get("activeRooms")) || {};
+      if (!rooms[b.room]) return Response.json({ ok: false, code: "notfound" }, { status: 404 });
+      return roomStub(this.env, b.room).fetch("https://room/admin-troll", { method: "POST", body: JSON.stringify({ pid, action, sec: b.sec }) });
     }
     if (url.pathname === "/draft") {
       const { pid } = await req.json().catch(() => ({}));
